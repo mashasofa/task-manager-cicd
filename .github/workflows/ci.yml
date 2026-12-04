@@ -1,0 +1,147 @@
+name: Java Application CI
+
+# --------------------------------------------------
+# События, запускающие Workflow
+# --------------------------------------------------
+on:
+  push:
+    branches:
+      - main
+      - "feature/**"
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+# Минимальные права токена GITHUB_TOKEN
+permissions:
+  contents: read
+
+# Новый запуск в той же ветке отменяет устаревший
+concurrency:
+  group: java-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # ==================================================
+  # Основное задание: сборка и тестирование
+  # ==================================================
+  verify:
+    name: Build, unit and integration tests
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: maven
+
+      - name: Show toolchain
+        shell: pwsh
+        run: |
+          java -version
+          mvn -version
+          git --version
+
+      - name: Build and verify
+        shell: pwsh
+        run: mvn -B -ntp clean verify
+
+      - name: Generate Surefire HTML report
+        if: always()
+        shell: pwsh
+        run: |
+          if (Test-Path 'target/surefire-reports') {
+            mvn -B -ntp surefire-report:report-only
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } else {
+            Write-Host 'Surefire reports are absent.'
+          }
+
+      - name: Generate JaCoCo HTML report
+        if: always()
+        shell: pwsh
+        run: |
+          if (Test-Path 'target/jacoco.exec') {
+            mvn -B -ntp jacoco:report
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } else {
+            Write-Host 'JaCoCo execution data is absent.'
+          }
+
+      - name: Upload test and coverage reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-reports-windows
+          path: |
+            target/surefire-reports/**
+            target/failsafe-reports/**
+            target/site/surefire-report.html
+            target/site/jacoco/**
+          if-no-files-found: warn
+          retention-days: 7
+
+      - name: Upload executable JAR
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: task-manager-jar
+          path: target/task-manager-cicd-1.0.0.jar
+          if-no-files-found: error
+          retention-days: 7
+
+  # ==================================================
+  # Вариант 5: дополнительный Job только для ветки main
+  # ==================================================
+  main-smoke-test:
+    name: Main only - smoke test of JAR
+    # Условие: событие push (или ручной запуск) именно в ветку main.
+    # Для feature/** и для pull_request (ref = refs/pull/N/merge) Job пропускается.
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    needs: verify
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Show trigger context
+        run: |
+          echo "Event:  ${{ github.event_name }}"
+          echo "Ref:    ${{ github.ref }}"
+          echo "Commit: ${{ github.sha }}"
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Download JAR from verify job
+        uses: actions/download-artifact@v4
+        with:
+          name: task-manager-jar
+
+      - name: Run JAR and check REST API
+        run: |
+          java -jar task-manager-cicd-1.0.0.jar --server.port=18081 > app.log 2>&1 &
+          APP_PID=$!
+          for i in $(seq 1 30); do
+            curl -s -o /dev/null http://localhost:18081/api/tasks && break
+            sleep 1
+          done
+          curl -s -f -X POST http://localhost:18081/api/tasks \
+               -H 'Content-Type: application/json' \
+               -d '{"title":"Smoke test","priority":"HIGH"}'
+          echo
+          CODE=$(curl -s -o /dev/null -w '%{http_code}' "http://localhost:18081/api/tasks?priority=HIGH")
+          echo "GET /api/tasks?priority=HIGH -> HTTP $CODE"
+          kill $APP_PID
+          test "$CODE" = "200"
+          echo "Smoke test passed"
+
+      - name: Calculate JAR SHA-256
+        run: sha256sum task-manager-cicd-1.0.0.jar | tee jar-sha256.txt
